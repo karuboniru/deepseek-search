@@ -40,7 +40,7 @@ The generated C header is not required to load the plugin.
 
 GitHub Actions builds Linux, macOS (`darwin`), and Windows for both `amd64` and
 `arm64` on main pushes, PRs, and manual runs. Pushing a version tag such as
-`v0.4.2` publishes a release only after all six builds and runtime checks pass.
+`v0.4.3` publishes a release only after all six builds and runtime checks pass.
 
 - Linux builds use Debian Bookworm; arm64 tests and library loading run under QEMU.
 - Windows builds cross-compile on Linux using a pinned, SHA-256-verified
@@ -153,13 +153,16 @@ until it finishes, the client cancels, or another limit is reached.
 - Multiple searches per response and successive search/model rounds are
   supported, including up to four queries in one search call. Searches run
   sequentially under service rate limiting.
-- Mixed client tools pause model continuation until their results arrive;
-  function and custom tool call IDs are validated before replay.
+- Mixed client tools pause model continuation until their results arrive.
+  Incremental `previous_response_id` requests validate function and custom tool
+  results against the saved response's current batch of pending calls.
 - Both `previous_response_id` and full-history replay are supported. Public
   search items have random IDs and carry their call/result history in
   `web_search_call.encrypted_content`, with server memory as a fallback.
   Replaying an item does not repeat its search. Full transcripts replace prior
-  history instead of appending stale state.
+  history. Full-history replay and compaction restore private search context
+  and forward ordinary client-tool calls and results unchanged for upstream
+  validation.
 - `/responses/compact` hydrates hidden search history before delegating to the
   host's nonstreaming compaction path, and retains the compact output for later
   continuation. This requires an upstream that supports host compaction.

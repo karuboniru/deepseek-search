@@ -100,53 +100,8 @@ func (e *Engine) RunObserved(ctx context.Context, tenant string, body []byte, mo
 	if err != nil {
 		return nil, err
 	}
-	fullReplay := restoredWeb || hasCompactionMarker(input) || (previous == "" && hasClientCall(input))
-	if missingPrevious && !fullReplay {
-		return nil, errors.New("previous_response_id not found for tenant")
-	}
-	if fullReplay {
-		c.pending, err = replayPending(input)
-		if err != nil {
-			return nil, err
-		}
-		c.history = append([]json.RawMessage(nil), input...)
-		if len(c.response) == 0 {
-			c.response = json.RawMessage(`{"output":[],"status":"completed"}`)
-		}
-	} else {
-		results := 0
-		for _, item := range input {
-			obj, _ := object(item)
-			typ := stringValue(obj["type"])
-			if typ == "function_call_output" || typ == "custom_tool_call_output" {
-				results++
-			}
-		}
-		if results > 0 && len(c.pending) == 0 {
-			return nil, errors.New("tool result has no pending call in saved response state")
-		}
-	}
-	if !fullReplay && len(c.pending) > 0 {
-		seen := make(map[string]bool)
-		for _, item := range input {
-			obj, errObj := object(item)
-			if errObj != nil || !isClientToolOutput(stringValue(obj["type"])) {
-				continue
-			}
-			id := stringValue(obj["call_id"])
-			pending, ok := c.pending[id]
-			if !ok || seen[id] || !matchesToolOutput(pending, stringValue(obj["type"])) {
-				return nil, fmt.Errorf("unexpected or repeated tool result for call_id %q", id)
-			}
-			seen[id] = true
-			delete(c.pending, id)
-		}
-		if len(seen) == 0 {
-			return nil, errors.New("pending tool results are required")
-		}
-	}
-	if !fullReplay {
-		c.history = append(c.history, input...)
+	if err := c.applyInput(input, previous, restoredWeb, missingPrevious); err != nil {
+		return nil, err
 	}
 	if !e.historyWithinLimit(c.history) {
 		return nil, errors.New("conversation history limit exceeded")
@@ -256,7 +211,6 @@ func (e *Engine) RunObserved(ctx context.Context, tenant string, body []byte, mo
 			return nil, err
 		}
 		roundItems := roundMembership(output)
-		priorCallIDs := callIDs(c.history)
 		historyOutputStart := len(c.history)
 		c.history = append(c.history, output...)
 		if !e.historyWithinLimit(c.history) {
@@ -289,12 +243,6 @@ func (e *Engine) RunObserved(ctx context.Context, tenant string, body []byte, mo
 					privateHistoryPositions = append(privateHistoryPositions, outputIndex)
 					publicOutput = append(publicOutput, nil)
 					continue
-				}
-				if priorCallIDs[id] {
-					return nil, fmt.Errorf("client call_id %q was already used", id)
-				}
-				if _, exists := c.pending[id]; exists {
-					return nil, fmt.Errorf("duplicate client call_id %q", id)
 				}
 				c.pending[id] = item
 			}
@@ -386,26 +334,15 @@ func (e *Engine) Compact(ctx context.Context, tenant string, body []byte, model 
 	if err != nil {
 		return nil, err
 	}
-	fullReplay := restoredWeb || hasCompactionMarker(input) || (previous == "" && hasClientCall(input))
-	if missingPrevious && !fullReplay {
-		return nil, errors.New("previous_response_id not found for tenant")
-	}
-	if fullReplay {
-		c.history = append([]json.RawMessage(nil), input...)
-	} else {
-		c.history = append(c.history, input...)
+	if err := c.applyInput(input, previous, restoredWeb, missingPrevious); err != nil {
+		return nil, err
 	}
 	if !e.historyWithinLimit(c.history) {
 		return nil, errors.New("conversation history limit exceeded")
 	}
-	pending, err := replayPending(c.history)
-	if err != nil {
-		return nil, err
-	}
-	if len(pending) > 0 {
+	if len(c.pending) > 0 {
 		return nil, errors.New("cannot compact with pending client tool calls")
 	}
-	c.pending = pending
 	if len(req["model"]) == 0 && len(c.model) > 0 {
 		req["model"] = c.model
 	}
@@ -522,16 +459,6 @@ func matchesToolOutput(call json.RawMessage, outputType string) bool {
 		(stringValue(obj["type"]) == "custom_tool_call" && outputType == "custom_tool_call_output")
 }
 
-func hasClientCall(items []json.RawMessage) bool {
-	for _, item := range items {
-		obj, err := object(item)
-		if err == nil && isToolCall(stringValue(obj["type"])) && stringValue(obj["name"]) != searchFunction {
-			return true
-		}
-	}
-	return false
-}
-
 func hasCompactionMarker(items []json.RawMessage) bool {
 	for _, item := range items {
 		obj, err := object(item)
@@ -540,17 +467,6 @@ func hasCompactionMarker(items []json.RawMessage) bool {
 		}
 	}
 	return false
-}
-
-func callIDs(items []json.RawMessage) map[string]bool {
-	ids := make(map[string]bool)
-	for _, item := range items {
-		obj, err := object(item)
-		if err == nil && isToolCall(stringValue(obj["type"])) {
-			ids[stringValue(obj["call_id"])] = true
-		}
-	}
-	return ids
 }
 
 func roundMembership(output []json.RawMessage) map[string]bool {
@@ -694,41 +610,35 @@ func replaceCallID(item json.RawMessage, id string) (json.RawMessage, error) {
 	return out, nil
 }
 
-func replayPending(items []json.RawMessage) (map[string]json.RawMessage, error) {
-	calls := make(map[string]json.RawMessage)
-	private := make(map[string]bool)
-	answered := make(map[string]bool)
-	for _, item := range items {
+func (c *conversation) applyInput(input []json.RawMessage, previous string, restoredWeb, missingPrevious bool) error {
+	if previous == "" || restoredWeb || hasCompactionMarker(input) {
+		// Replayed public tool history belongs to the client and upstream model.
+		c.history = input
+		clear(c.pending)
+		return nil
+	}
+	if missingPrevious {
+		return errors.New("previous_response_id not found for tenant")
+	}
+	before := len(c.pending)
+	for _, item := range input {
 		obj, _ := object(item)
 		typ := stringValue(obj["type"])
-		id := stringValue(obj["call_id"])
-		if isToolCall(typ) {
-			if id == "" || calls[id] != nil {
-				return nil, fmt.Errorf("missing or duplicate replay call_id %q", id)
-			}
-			calls[id] = item
-			private[id] = typ == "function_call" && stringValue(obj["name"]) == searchFunction
-			continue
-		}
 		if !isClientToolOutput(typ) {
 			continue
 		}
-		call, ok := calls[id]
-		if !ok || answered[id] || !matchesToolOutput(call, typ) {
-			return nil, fmt.Errorf("orphan or mismatched replay tool result for call_id %q", id)
+		id := stringValue(obj["call_id"])
+		call, ok := c.pending[id]
+		if !ok || !matchesToolOutput(call, typ) {
+			return fmt.Errorf("unexpected or repeated tool result for call_id %q", id)
 		}
-		answered[id] = true
+		delete(c.pending, id)
 	}
-	pending := make(map[string]json.RawMessage)
-	for id, call := range calls {
-		if !answered[id] {
-			if private[id] {
-				return nil, fmt.Errorf("web_search result missing for call_id %q", id)
-			}
-			pending[id] = call
-		}
+	if before > 0 && before == len(c.pending) {
+		return errors.New("pending tool results are required")
 	}
-	return pending, nil
+	c.history = append(c.history, input...)
+	return nil
 }
 
 func addUsage(raw json.RawMessage, totals map[string]int64) {
@@ -856,13 +766,14 @@ func (e *Engine) pause(c conversation, previous string, reserved reservedRespons
 	if err != nil {
 		return nil, fmt.Errorf("decode paused response: %w", err)
 	}
+	var batch []json.RawMessage
+	if err := json.Unmarshal(response["output"], &batch); err != nil {
+		return nil, fmt.Errorf("decode pending tool batch: %w", err)
+	}
 	var output []json.RawMessage
-	for _, item := range c.history {
-		obj, errObj := object(item)
-		if errObj != nil || !isToolCall(stringValue(obj["type"])) {
-			continue
-		}
-		if _, pending := c.pending[stringValue(obj["call_id"])]; pending {
+	for _, item := range batch {
+		obj, _ := object(item)
+		if isToolCall(stringValue(obj["type"])) && c.pending[stringValue(obj["call_id"])] != nil {
 			output = append(output, item)
 		}
 	}

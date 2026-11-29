@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -35,6 +37,29 @@ func scriptedModel(t *testing.T, responses ...string) (Model, *[][]byte) {
 		return []byte(responses[index]), nil
 	}
 	return model, requests
+}
+
+func requireModelHistory(t *testing.T, requests [][]byte, want []json.RawMessage) {
+	t.Helper()
+	if len(requests) != 1 {
+		t.Fatalf("model requests=%d, want 1", len(requests))
+	}
+	got := capsuleHistory(t, requests[0])
+	if len(got) != len(want) {
+		t.Fatalf("history items=%d, want %d: %s", len(got), len(want), requests[0])
+	}
+	for i := range want {
+		var gotItem, wantItem any
+		if err := json.Unmarshal(got[i], &gotItem); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(want[i], &wantItem); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(gotItem, wantItem) {
+			t.Errorf("history[%d]=%s, want %s", i, got[i], want[i])
+		}
+	}
 }
 
 func TestSearchLoopPreservesReasoningAndPrivateReplay(t *testing.T) {
@@ -327,41 +352,53 @@ func TestIncompleteModelResponseDoesNotSearch(t *testing.T) {
 	}
 }
 
-func TestExpandedMixedCallsValidateClientResults(t *testing.T) {
+func TestExpandedMixedCallsPreserveClientHistory(t *testing.T) {
 	searcher := new(fakeSearcher)
-	engine := NewEngine(searcher, Options{})
+	producer := NewEngine(searcher, Options{})
 	firstModel, _ := scriptedModel(t,
 		`{"output":[{"type":"function_call","name":"__deepseek_web_search","call_id":"search_1","arguments":"{\"action\":\"search\",\"query\":\"Go\"}"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking"}]},{"type":"custom_tool_call","name":"code","call_id":"client_1","input":"print(1)"}]}`,
 	)
-	first, err := engine.Run(context.Background(), "tenant", []byte(`{"input":"Question","tools":[{"type":"web_search"}]}`), firstModel)
+	first, err := producer.Run(context.Background(), "tenant", []byte(`{"input":"Question","tools":[{"type":"web_search"}]}`), firstModel)
 	if err != nil {
 		t.Fatal(err)
 	}
 	response, _ := object(first)
-	var output []json.RawMessage
-	_ = json.Unmarshal(response["output"], &output)
-	input := append([]json.RawMessage{json.RawMessage(`{"role":"user","content":"Question"}`)}, output...)
-	input = append(input, json.RawMessage(`{"type":"custom_tool_call_output","call_id":"client_1","output":"1"}`))
-	inputBody, _ := json.Marshal(input)
-	secondModel, requests := scriptedModel(t, `{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}]}`)
-	_, err = engine.Run(context.Background(), "tenant", []byte(`{"input":`+string(inputBody)+`,"tools":[{"type":"web_search"}]}`), secondModel)
-	if err != nil {
-		t.Fatal(err)
+	previous := stringValue(response["id"])
+	saved, ok := producer.states.get("tenant", previous)
+	if !ok {
+		t.Fatal("producer state missing")
 	}
-	if len(*requests) != 1 || len(searcher.queries) != 1 || !strings.Contains(string((*requests)[0]), `"custom_tool_call_output"`) || !strings.Contains(string((*requests)[0]), `"function_call_output"`) {
-		t.Fatalf("expanded transcript did not restore both results: requests=%v searches=%v", *requests, searcher.queries)
+	input := append([]json.RawMessage{json.RawMessage(`{"role":"user","content":"Question"}`)}, capsuleOutput(t, first)...)
+	for _, test := range []struct {
+		name    string
+		engine  *Engine
+		results []json.RawMessage
+	}{
+		{name: "unresolved call with a known response", engine: producer},
+		{
+			name:   "results with a missing response",
+			engine: NewEngine(searcher, Options{}),
+			results: []json.RawMessage{
+				json.RawMessage(`{"type":"function_call_output","call_id":"client_1","output":"different tool result type"}`),
+				json.RawMessage(`{"type":"custom_tool_call_output","call_id":"client_1","output":"first"}`),
+				json.RawMessage(`{"type":"custom_tool_call_output","call_id":"client_1","output":"second"}`),
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]any{"previous_response_id": previous, "input": append(slices.Clone(input), test.results...)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			model, requests := scriptedModel(t, `{"output":[]}`)
+			if _, err := test.engine.Run(context.Background(), "tenant", body, model); err != nil {
+				t.Fatal(err)
+			}
+			requireModelHistory(t, *requests, append(slices.Clone(saved.history), test.results...))
+		})
 	}
-	modelRequest, _ := object((*requests)[0])
-	var history []map[string]json.RawMessage
-	_ = json.Unmarshal(modelRequest["input"], &history)
-	if len(history) < 6 || stringValue(history[1]["type"]) != "function_call" || stringValue(history[2]["type"]) != "message" || stringValue(history[3]["type"]) != "custom_tool_call" || stringValue(history[4]["type"]) != "function_call_output" {
-		t.Fatalf("parallel calls were split by a hidden result: %s", modelRequest["input"])
-	}
-	bad := append([]json.RawMessage(nil), input...)
-	bad[len(bad)-1] = json.RawMessage(`{"type":"function_call_output","call_id":"client_1","output":"wrong"}`)
-	badBody, _ := json.Marshal(bad)
-	if _, err := engine.Run(context.Background(), "tenant", []byte(`{"input":`+string(badBody)+`,"tools":[{"type":"web_search"}]}`), secondModel); err == nil {
-		t.Fatal("mismatched expanded client result accepted")
+	if len(searcher.queries) != 1 {
+		t.Fatalf("replay repeated search: %v", searcher.queries)
 	}
 }
 
@@ -399,34 +436,37 @@ func TestSearchQueriesAndFindPageSnippets(t *testing.T) {
 
 func TestCompactHydratesWebHistoryAndReplacesItWithCompaction(t *testing.T) {
 	searcher := new(fakeSearcher)
-	engine := NewEngine(searcher, Options{})
+	producer := NewEngine(searcher, Options{})
 	firstModel, _ := scriptedModel(t,
-		`{"output":[{"type":"function_call","name":"__deepseek_web_search","call_id":"call_1","arguments":"{\"action\":\"search\",\"query\":\"Go\"}"}]}`,
-		`{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Old answer"}]}]}`,
+		`{"output":[{"type":"function_call","name":"__deepseek_web_search","call_id":"call_1","arguments":"{\"action\":\"search\",\"query\":\"Go\"}"},{"type":"custom_tool_call","name":"client","call_id":"client_1","input":"original input"}]}`,
 	)
-	first, err := engine.Run(context.Background(), "tenant", []byte(`{"model":"deepseek","input":"Old question","tools":[{"type":"web_search"}]}`), firstModel)
+	first, err := producer.Run(context.Background(), "tenant", []byte(`{"model":"deepseek","input":"Old question","tools":[{"type":"web_search"}]}`), firstModel)
 	if err != nil {
 		t.Fatal(err)
 	}
 	firstResponse, _ := object(first)
-	var firstOutput []json.RawMessage
-	_ = json.Unmarshal(firstResponse["output"], &firstOutput)
-	var web json.RawMessage
-	for _, item := range firstOutput {
-		obj, _ := object(item)
-		if stringValue(obj["type"]) == "web_search_call" {
-			web = item
-		}
+	previous := stringValue(firstResponse["id"])
+	saved, ok := producer.states.get("tenant", previous)
+	if !ok {
+		t.Fatal("producer state missing")
 	}
-	compactInput, _ := json.Marshal([]json.RawMessage{json.RawMessage(`{"role":"user","content":"Old question"}`), web})
-	compactModel, compactRequests := scriptedModel(t, `{"output":[{"type":"compaction","encrypted_content":"opaque-summary"}]}`)
-	engine = NewEngine(searcher, Options{})
-	compacted, err := engine.Compact(context.Background(), "tenant", []byte(`{"model":"deepseek","previous_response_id":"evicted-response","input":`+string(compactInput)+`}`), compactModel)
+	orphan := json.RawMessage(`{"type":"function_call_output","call_id":"outside-summary","output":[{"type":"input_text","text":"retained output"}]}`)
+	input := append([]json.RawMessage{json.RawMessage(`{"role":"user","content":"Old question"}`)}, capsuleOutput(t, first)...)
+	input = append(input, orphan)
+	body, err := json.Marshal(map[string]any{"model": "deepseek", "previous_response_id": previous, "input": input})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(*compactRequests) != 1 || !strings.Contains(string((*compactRequests)[0]), "function_call_output") || len(searcher.queries) != 1 {
-		t.Fatalf("compact did not hydrate private result: requests=%v searches=%v", *compactRequests, searcher.queries)
+	summary := json.RawMessage(`{"type":"compaction","encrypted_content":"opaque-summary"}`)
+	compactModel, compactRequests := scriptedModel(t, `{"output":[`+string(summary)+`]}`)
+	engine := NewEngine(searcher, Options{})
+	compacted, err := engine.Compact(context.Background(), "tenant", body, compactModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireModelHistory(t, *compactRequests, append(slices.Clone(saved.history), orphan))
+	if len(searcher.queries) != 1 {
+		t.Fatalf("compact repeated search: %v", searcher.queries)
 	}
 	compactedResponse, _ := object(compacted)
 	nextModel, nextRequests := scriptedModel(t, `{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"New answer"}]}]}`)
@@ -434,9 +474,32 @@ func TestCompactHydratesWebHistoryAndReplacesItWithCompaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string((*nextRequests)[0]), "Old question") || !strings.Contains(string((*nextRequests)[0]), "opaque-summary") {
-		t.Fatalf("compaction did not replace old history: %s", (*nextRequests)[0])
+	requireModelHistory(t, *nextRequests, []json.RawMessage{summary, json.RawMessage(`{"role":"user","content":"New question"}`)})
+}
+
+func TestCompactIncrementalClientResults(t *testing.T) {
+	engine := NewEngine(nil, Options{})
+	call := json.RawMessage(`{"type":"custom_tool_call","name":"client","call_id":"client_1","input":"original input"}`)
+	firstModel, _ := scriptedModel(t, `{"output":[`+string(call)+`]}`)
+	first, err := engine.Run(context.Background(), "tenant", []byte(`{"input":"Question"}`), firstModel)
+	if err != nil {
+		t.Fatal(err)
 	}
+	firstResponse, _ := object(first)
+	previous := stringValue(firstResponse["id"])
+	compactModel, requests := scriptedModel(t, `{"output":[{"type":"compaction","encrypted_content":"opaque-summary"}]}`)
+	if _, err := engine.Compact(context.Background(), "tenant", []byte(`{"previous_response_id":"`+previous+`"}`), compactModel); err == nil {
+		t.Fatal("compaction accepted an unresolved incremental client call")
+	}
+	if len(*requests) != 0 {
+		t.Fatal("compaction called the model with an unresolved incremental client call")
+	}
+	result := json.RawMessage(`{"type":"custom_tool_call_output","call_id":"client_1","output":"done"}`)
+	body := []byte(`{"previous_response_id":"` + previous + `","input":[` + string(result) + `]}`)
+	if _, err := engine.Compact(context.Background(), "tenant", body, compactModel); err != nil {
+		t.Fatal(err)
+	}
+	requireModelHistory(t, *requests, []json.RawMessage{json.RawMessage(`{"role":"user","content":"Question"}`), call, result})
 }
 
 func TestMixedClientCallsPauseUntilAllResultsAndIsolateTenant(t *testing.T) {

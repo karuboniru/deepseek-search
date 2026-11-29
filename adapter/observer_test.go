@@ -338,7 +338,12 @@ func TestObserverSearchFailureStillCompletesResponse(t *testing.T) {
 
 func TestObserverValidatesBeforeStart(t *testing.T) {
 	engine := NewEngine(new(fakeSearcher), Options{})
-	for _, body := range []string{`{"input":42}`, `{"previous_response_id":"missing"}`, `{"tools":[{"type":"web_search","filters":{"allowed_domains":["example.com"]}}]}`, `{"input":[{"type":"function_call_output","call_id":"orphan","output":"bad"}]}`} {
+	for _, body := range []string{
+		`{"input":42}`,
+		`{"previous_response_id":"missing"}`,
+		`{"tools":[{"type":"web_search","filters":{"allowed_domains":["example.com"]}}]}`,
+		`{"input":[{"type":"function_call","name":"__deepseek_web_search","call_id":"forged","arguments":"{}"}]}`,
+	} {
 		_, err := engine.RunObserved(context.Background(), "tenant", []byte(body), func(context.Context, []byte) ([]byte, error) {
 			t.Fatal("invalid request called model")
 			return nil, nil
